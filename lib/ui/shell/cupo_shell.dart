@@ -8,6 +8,7 @@ import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/douban_discovery_engine.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/device_profile.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../pages/browse_page.dart';
 import '../pages/detail_page.dart';
@@ -173,6 +174,15 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
       _repoSwitchNode.canRequestFocus = false;
       _repoSwitchNode.skipTraversal = true;
     }
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    debugPrint('[CupoShell] didHaveMemoryPressure: clearing imageCache & idle JS WebViews');
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+    unawaited(CupoDeviceProfile.trimIdleContexts());
   }
 
   @override
@@ -966,6 +976,23 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
     );
   }
 
+  Widget _navigationBackdrop({
+    required double sigma,
+    required Widget child,
+  }) {
+    if (CupoDeviceProfile.isTvMode(context) ||
+        CupoDeviceProfile.isLowMemoryAndroid) {
+      return ColoredBox(
+        color: CupoColors.surface.withValues(alpha: 0.94),
+        child: child,
+      );
+    }
+    return BackdropFilter(
+      filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+      child: child,
+    );
+  }
+
   Widget _buildWideLayout(Widget content) {
     final activeSiteName = _navigation.$1 ?? '未选站源';
     final viewPadding = MediaQuery.paddingOf(context);
@@ -1029,8 +1056,8 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
                   if (!hasFocus) _cancelRailPreview();
                 },
                 child: ClipRect(
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                  child: _navigationBackdrop(
+                    sigma: 22,
                     child: AnimatedContainer(
                       key: const ValueKey('cupo_wide_rail'),
                       duration: const Duration(milliseconds: 220),
@@ -1288,8 +1315,8 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
         ],
       ),
       bottomNavigationBar: ClipRect(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+        child: _navigationBackdrop(
+          sigma: 20,
           child: Container(
             decoration: const BoxDecoration(
               color: Color(0xE00E1017),

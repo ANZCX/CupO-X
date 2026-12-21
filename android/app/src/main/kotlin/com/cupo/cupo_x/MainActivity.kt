@@ -1,6 +1,8 @@
 package com.cupo.cupo_x
 
 import android.annotation.SuppressLint
+import android.annotation.TargetApi
+import android.app.ActivityManager
 import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
@@ -12,6 +14,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
+import android.webkit.RenderProcessGoneDetail
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -28,6 +32,8 @@ import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
+private const val TAG = "CupoX"
+
 class MainActivity : FlutterActivity() {
     companion object {
         private const val DEVICE_CHANNEL = "com.cupo.x/device"
@@ -40,12 +46,13 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val profile = getDeviceProfile()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DEVICE_CHANNEL)
             .setMethodCallHandler { call, result ->
-                if (call.method == "isAndroidTv") {
-                    result.success(detectAndroidTv())
-                } else {
-                    result.notImplemented()
+                when (call.method) {
+                    "isAndroidTv" -> result.success(profile["isTv"])
+                    "getDeviceProfile" -> result.success(profile)
+                    else -> result.notImplemented()
                 }
             }
 
@@ -112,7 +119,9 @@ class MainActivity : FlutterActivity() {
 
         val jsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, JS_RUNTIME_CHANNEL)
         jsRuntime?.disposeAll()
-        jsRuntime = CupoWebViewJsRuntime(applicationContext, jsChannel).also { runtime ->
+        val constrained = profile["isTv"] == true || profile["isLowRamDevice"] == true ||
+            (profile["totalRamMb"] as Int) in 1..2560
+        jsRuntime = CupoWebViewJsRuntime(applicationContext, jsChannel, constrained).also { runtime ->
             jsChannel.setMethodCallHandler { call, result ->
                 runtime.handleMethodCall(call.method, call.arguments, result)
             }
@@ -282,21 +291,37 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun detectAndroidTv(): Boolean {
-        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
-        if (uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) {
-            return true
+    private fun detectAndroidTv(): Boolean = try {
+        val uiMode = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "TV detection failed: ${e.javaClass.simpleName}")
+        resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK ==
+            Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun getDeviceProfile(): Map<String, Any> {
+        var totalRamMb = 0
+        var isLowRamDevice = false
+        try {
+            val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            isLowRamDevice = manager.isLowRamDevice
+            val info = ActivityManager.MemoryInfo()
+            manager.getMemoryInfo(info)
+            totalRamMb = (info.totalMem / (1024L * 1024L)).toInt()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Memory probe failed: ${e.javaClass.simpleName}")
         }
-        val pm = packageManager
-        if (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
-            return true
-        }
-        // Many Chinese Android 9 TVs / set-top boxes omit FEATURE_LEANBACK but
-        // report no touchscreen hardware.
-        if (!pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
-            return true
-        }
-        return false
+        return mapOf(
+            "isTv" to detectAndroidTv(),
+            "totalRamMb" to totalRamMb,
+            "isLowRamDevice" to isLowRamDevice,
+            "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: ""),
+            "sdkInt" to Build.VERSION.SDK_INT,
+            "model" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+        )
     }
 
     override fun onFlutterUiDisplayed() {
@@ -329,6 +354,7 @@ class MainActivity : FlutterActivity() {
 private class CupoWebViewJsRuntime(
     private val appContext: Context,
     private val channel: MethodChannel,
+    isTvOrLowRam: Boolean,
 ) {
     private data class PendingEval(
         val contextId: String,
@@ -337,12 +363,14 @@ private class CupoWebViewJsRuntime(
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val webViews = LinkedHashMap<String, WebView>()
+    private val webViews = LinkedHashMap<String, WebView>(4, 0.75f, true)
     private val pendingInits = HashMap<String, MethodChannel.Result>()
     private val pendingInitTimeouts = HashMap<String, Runnable>()
     private val pendingCalls = HashMap<String, PendingEval>()
     private val callSeq = AtomicLong(1L)
-    private val maxContexts = 10
+    private val maxContexts = if (isTvOrLowRam) 2 else 4
+    private val idleTtlMs = 45_000L
+    private val idleTimeouts = HashMap<String, Runnable>()
     private val createTimeoutMs = 8000L
 
     private inner class JsBridge(private val contextId: String) {
@@ -381,6 +409,7 @@ private class CupoWebViewJsRuntime(
             mainHandler.post {
                 val entry = pendingCalls.remove(callId) ?: return@post
                 mainHandler.removeCallbacks(entry.timeoutRunnable)
+                scheduleIdleExpiry(entry.contextId)
                 entry.result.success(payloadJson)
             }
         }
@@ -402,8 +431,12 @@ private class CupoWebViewJsRuntime(
                 }
                 mainHandler.post {
                     try {
-                        evictIfNeeded(contextId)
+                        if (!evictIfNeeded(contextId)) {
+                            result.error("BUSY", "WebView pool full ($maxContexts)", null)
+                            return@post
+                        }
                         val wv = WebView(appContext)
+                        webViews[contextId] = wv
                         wv.settings.javaScriptEnabled = true
                         wv.settings.domStorageEnabled = true
                         wv.settings.allowFileAccess = false
@@ -413,22 +446,23 @@ private class CupoWebViewJsRuntime(
 
                         pendingInits[contextId] = result
                         val timeoutTask = Runnable {
-                            val cb = pendingInits.remove(contextId) ?: return@Runnable
-                            pendingInitTimeouts.remove(contextId)
-                            webViews.remove(contextId)?.let { destroyWebView(it) }
-                            cb.error("NO_CONTEXT", "WebView createContext timed out: $contextId", null)
+                            destroyContext(contextId, "WebView createContext timed out: $contextId")
                         }
                         pendingInitTimeouts[contextId] = timeoutTask
                         mainHandler.postDelayed(timeoutTask, createTimeoutMs)
 
                         wv.webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                val cb = pendingInits.remove(contextId) ?: return
-                                pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
-                                if (webViews[contextId] !== wv) {
-                                    cb.error("NO_CONTEXT", "WebView context replaced before ready: $contextId", null)
-                                    return
+                            @TargetApi(26)
+                            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                                Log.w(TAG, "WebView render process gone for $contextId, didCrash=${detail?.didCrash()}")
+                                if (webViews[contextId] === wv) {
+                                    destroyContext(contextId, "WebView renderer terminated")
                                 }
+                                return true
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                if (pendingInits[contextId] !== result) return
                                 val bootstrap = """
                                     if (typeof globalThis === 'undefined') { window.globalThis = window; }
                                     window.__cupoNativeReq = function(reqId, url, optsJson) {
@@ -441,11 +475,19 @@ private class CupoWebViewJsRuntime(
                                     catch (_) { window.__cupoLocal = {}; }
                                 """.trimIndent() + "\n" + prelude
                                 wv.evaluateJavascript(bootstrap) {
+                                    // A timeout or renderer death may have already failed this init.
+                                    if (pendingInits[contextId] !== result) return@evaluateJavascript
+                                    val cb = pendingInits.remove(contextId) ?: return@evaluateJavascript
+                                    pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
+                                    if (webViews[contextId] !== wv) {
+                                        cb.error("NO_CONTEXT", "WebView replaced before ready", null)
+                                        return@evaluateJavascript
+                                    }
+                                    scheduleIdleExpiry(contextId)
                                     cb.success(true)
                                 }
                             }
                         }
-                        webViews[contextId] = wv
                         wv.loadDataWithBaseURL(
                             "https://cupo.local/",
                             "<!DOCTYPE html><html><head><meta charset='utf-8'></head><body></body></html>",
@@ -457,7 +499,8 @@ private class CupoWebViewJsRuntime(
                         pendingInits.remove(contextId)
                         pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
                         webViews.remove(contextId)?.let { destroyWebView(it) }
-                        result.error("WEBVIEW_INIT_FAILED", e.message, null)
+                        Log.w(TAG, "WebView init failed: ${e.javaClass.simpleName}")
+                        result.error("WEBVIEW_INIT_FAILED", "WebView init failed", null)
                     }
                 }
             }
@@ -473,9 +516,11 @@ private class CupoWebViewJsRuntime(
                         result.error("NO_CONTEXT", "WebView context not found: $contextId", null)
                         return@post
                     }
+                    idleTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
                     val callId = "c_${callSeq.getAndIncrement()}"
                     val timeoutTask = Runnable {
                         val entry = pendingCalls.remove(callId) ?: return@Runnable
+                        scheduleIdleExpiry(contextId)
                         entry.result.success("{\"ok\":false,\"error\":\"JS execution timed out\"}")
                     }
                     pendingCalls[callId] = PendingEval(contextId, result, timeoutTask)
@@ -502,6 +547,13 @@ private class CupoWebViewJsRuntime(
                 }
             }
 
+            "trimIdleContexts" -> mainHandler.post {
+                for (id in webViews.keys.filterNot(::isContextBusy)) {
+                    destroyContext(id, "WebView idle trim")
+                }
+                result.success(null)
+            }
+
             "disposeContext" -> {
                 val contextId = (args?.get("contextId") as? String).orEmpty()
                 mainHandler.post {
@@ -519,17 +571,29 @@ private class CupoWebViewJsRuntime(
         return pendingCalls.values.any { it.contextId == contextId }
     }
 
-    private fun evictIfNeeded(incomingId: String) {
+    // Handler measures the TTL from the last completed init/eval using uptime.
+    private fun scheduleIdleExpiry(contextId: String) {
+        if (isContextBusy(contextId)) return
+        val expiry = Runnable {
+            if (!isContextBusy(contextId)) destroyContext(contextId, "WebView idle timeout")
+        }
+        idleTimeouts[contextId] = expiry
+        mainHandler.postDelayed(expiry, idleTtlMs)
+    }
+
+    private fun evictIfNeeded(incomingId: String): Boolean {
         if (webViews.containsKey(incomingId) || pendingInits.containsKey(incomingId)) {
             destroyContext(incomingId, "WebView context replaced: $incomingId")
         }
         while (webViews.size >= maxContexts) {
-            val evictKey = webViews.keys.firstOrNull { !isContextBusy(it) } ?: break
+            val evictKey = webViews.keys.firstOrNull { !isContextBusy(it) } ?: return false
             destroyContext(evictKey, "WebView context evicted (LRU): $evictKey")
         }
+        return true
     }
 
     private fun destroyContext(contextId: String, reason: String) {
+        idleTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
         pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
         pendingInits.remove(contextId)?.error("NO_CONTEXT", reason, null)
 
@@ -545,10 +609,10 @@ private class CupoWebViewJsRuntime(
 
     private fun destroyWebView(wv: WebView) {
         try {
-            wv.stopLoading()
-            wv.removeJavascriptInterface("CupoBridge")
+            // A dead renderer must not be used again, even for stopLoading().
             wv.destroy()
-        } catch (_: Throwable) {
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "WebView destroy failed: ${e.javaClass.simpleName}")
         }
     }
 

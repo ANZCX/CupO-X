@@ -1,6 +1,7 @@
 import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -14,6 +15,87 @@ abstract final class CupoDeviceProfile {
 
   static bool? _nativeIsAndroidTv;
   static bool _initialized = false;
+  static int? _totalRamMb;
+  static bool _isLowRamDevice = false;
+  static String _primaryAbi = '';
+  static int? _sdkInt;
+  static String _deviceModel = '';
+
+  static int? get totalRamMb => debugOverrideTotalRamMb ?? _totalRamMb;
+  static bool get isLowRamDevice =>
+      debugOverrideIsLowRamDevice ?? _isLowRamDevice;
+  static String get primaryAbi => _primaryAbi;
+  static int? get sdkInt => _sdkInt;
+  static String get deviceModel => _deviceModel;
+
+  @visibleForTesting
+  static int? debugOverrideTotalRamMb;
+
+  @visibleForTesting
+  static bool? debugOverrideIsLowRamDevice;
+
+  static bool get isAndroidTvNative =>
+      debugOverrideIsTv ?? _nativeIsAndroidTv ?? false;
+
+  static bool get isLowMemoryAndroid {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    return isLowRamDevice || _isSmallRam(totalRamMb);
+  }
+
+  static bool get isConstrainedTvOrLowMem =>
+      isAndroidTvNative ||
+      isLowMemoryAndroid ||
+      debugOverrideIsLowRamDevice == true ||
+      _isSmallRam(debugOverrideTotalRamMb);
+
+  static bool _isSmallRam(int? mb) => mb != null && mb > 0 && mb <= 2560;
+
+  static const _mb = 1024 * 1024;
+
+  static ({int maxCount, int maxBytes}) recommendedImageCacheLimits({
+    required bool isConstrained,
+  }) => isConstrained
+      ? (maxCount: 80, maxBytes: 40 * _mb)
+      : (maxCount: 1000, maxBytes: 100 * _mb);
+
+  static ({
+    int playerBufferBytes,
+    int demuxerMaxBytes,
+    int demuxerBackBytes,
+    int cacheSecs,
+    int streamBufferBytes,
+  })
+  recommendedMpvBufferProfile({
+    required bool isConstrained,
+    required bool isLiveMode,
+  }) {
+    if (!isConstrained) {
+      return (
+        playerBufferBytes: 64 * _mb,
+        demuxerMaxBytes: 128 * _mb,
+        demuxerBackBytes: 32 * _mb,
+        cacheSecs: 60,
+        streamBufferBytes: 2 * _mb,
+      );
+    }
+    return (
+      playerBufferBytes: (isLiveMode ? 16 : 24) * _mb,
+      demuxerMaxBytes: (isLiveMode ? 16 : 32) * _mb,
+      demuxerBackBytes: (isLiveMode ? 4 : 8) * _mb,
+      cacheSecs: isLiveMode ? 10 : 25,
+      streamBufferBytes: 512 * 1024,
+    );
+  }
+
+  static Future<void> trimIdleContexts() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await const MethodChannel('com.cupo.x/js_runtime')
+          .invokeMethod<void>('trimIdleContexts');
+    } on Exception catch (e) {
+      debugPrint('[WebView] trim failed: ${e.runtimeType}');
+    }
+  }
 
   @visibleForTesting
   static bool? debugOverrideIsTv;
@@ -21,8 +103,7 @@ abstract final class CupoDeviceProfile {
   @visibleForTesting
   static bool? debugOverrideIsMobileTouch;
 
-  /// Queries Android's `UiModeManager` / `PackageManager` once on startup.
-  /// No-op on non-Android platforms and gracefully silent if the channel is absent.
+  /// Query the native profile once. Older Android hosts only expose isAndroidTv.
   static Future<void> init() async {
     if (_initialized) return;
     _initialized = true;
@@ -31,12 +112,25 @@ abstract final class CupoDeviceProfile {
       return;
     }
     try {
-      final result = await _channel.invokeMethod<bool>('isAndroidTv');
-      if (result != null) {
-        _nativeIsAndroidTv = result;
+      final profile = await _channel.invokeMapMethod<String, dynamic>(
+        'getDeviceProfile',
+      );
+      if (profile != null) {
+        _nativeIsAndroidTv = profile['isTv'] as bool?;
+        _totalRamMb = profile['totalRamMb'] as int?;
+        _isLowRamDevice = profile['isLowRamDevice'] == true;
+        _primaryAbi = profile['abi'] as String? ?? '';
+        _sdkInt = profile['sdkInt'] as int?;
+        _deviceModel = profile['model'] as String? ?? '';
       }
-    } catch (_) {
-      // Fall back to viewport heuristic when channel is unavailable.
+    } catch (e) {
+      debugPrint('[DeviceProfile] profile unavailable: ${e.runtimeType}');
+    }
+    if (_nativeIsAndroidTv != null) return;
+    try {
+      _nativeIsAndroidTv = await _channel.invokeMethod<bool>('isAndroidTv');
+    } on Exception catch (e) {
+      debugPrint('[DeviceProfile] TV probe unavailable: ${e.runtimeType}');
     }
   }
 
@@ -64,6 +158,13 @@ abstract final class CupoDeviceProfile {
   @visibleForTesting
   static void resetForTesting() {
     debugOverrideIsTv = null;
+    debugOverrideTotalRamMb = null;
+    debugOverrideIsLowRamDevice = null;
+    _totalRamMb = null;
+    _isLowRamDevice = false;
+    _primaryAbi = '';
+    _sdkInt = null;
+    _deviceModel = '';
     debugOverrideIsMobileTouch = null;
     _nativeIsAndroidTv = null;
     _initialized = false;

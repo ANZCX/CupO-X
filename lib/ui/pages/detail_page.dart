@@ -301,6 +301,7 @@ class _DetailPageState extends State<DetailPage> {
   MediaMeta? _meta;
   WatchHistoryItem? _history;
   bool _isFavorite = false;
+  bool _isOpeningPlayer = false;
   bool _isLoadingDetail = true;
   String _detailError = '';
   bool _synopsisExpanded = false;
@@ -398,29 +399,35 @@ class _DetailPageState extends State<DetailPage> {
     required int episodeIndex,
     int positionMs = 0,
   }) async {
-    if (_vod.playSources.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('当前影片暂无可播放线路')),
-      );
-      return;
-    }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => PlayerPage.vod(
-          sourceManager: widget.sourceManager,
-          vod: _vod,
-          initialRouteIndex: routeIndex,
-          initialEpisodeIndex: episodeIndex,
-          initialPositionMs: positionMs,
-          onOpenCloudSettings: () {
-            Navigator.of(context).maybePop();
-            widget.onOpenCloudSettings?.call();
-          },
+    if (_isOpeningPlayer) return;
+    _isOpeningPlayer = true;
+    try {
+      if (_vod.playSources.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('当前影片暂无可播放线路')),
+        );
+        return;
+      }
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => PlayerPage.vod(
+            sourceManager: widget.sourceManager,
+            vod: _vod,
+            initialRouteIndex: routeIndex,
+            initialEpisodeIndex: episodeIndex,
+            initialPositionMs: positionMs,
+            onOpenCloudSettings: () {
+              Navigator.of(context).maybePop();
+              widget.onOpenCloudSettings?.call();
+            },
+          ),
         ),
-      ),
-    );
-    if (mounted) {
-      setState(_refreshLocalState);
+      );
+      if (mounted) {
+        setState(_refreshLocalState);
+      }
+    } finally {
+      _isOpeningPlayer = false;
     }
   }
 

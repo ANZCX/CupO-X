@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show File, Platform;
+import 'dart:io' show File, FileSystemException, Platform;
 
 import 'package:flutter/foundation.dart'
     show debugPrint, kIsWeb, visibleForTesting;
@@ -20,6 +20,7 @@ import '../../core/player/mpv_error_classifier.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/player/stream_throttle_guard.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/device_profile.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/episode_picker_widgets.dart';
@@ -112,7 +113,12 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   static const List<double> _speedOptions = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
+  bool _isDisposing = false;
   Player? _player;
+  late final _mpvBuffers = CupoDeviceProfile.recommendedMpvBufferProfile(
+    isConstrained: CupoDeviceProfile.isConstrainedTvOrLowMem,
+    isLiveMode: widget.isLiveMode,
+  );
   VideoController? _videoController;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
@@ -237,7 +243,10 @@ class _PlayerPageState extends State<PlayerPage> {
 
   bool get _isDesktop =>
       !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
-  bool get _isMobile => !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+  bool get _shouldManageMobileOrientation =>
+      !kIsWeb &&
+      (Platform.isIOS ||
+          (Platform.isAndroid && !CupoDeviceProfile.isAndroidTvNative));
 
   @override
   void initState() {
@@ -252,10 +261,14 @@ class _PlayerPageState extends State<PlayerPage> {
     _liveChannelIndex = widget.initialLiveChannelIndex;
     _liveLineIndex = widget.initialLiveLineIndex;
 
+    if (CupoDeviceProfile.isConstrainedTvOrLowMem) {
+      PaintingBinding.instance.imageCache.clear();
+      unawaited(CupoDeviceProfile.trimIdleContexts());
+    }
     if (!widget.testDisableNativePlayer) {
       final player = Player(
-        configuration: const PlayerConfiguration(
-          bufferSize: 64 * 1024 * 1024,
+        configuration: PlayerConfiguration(
+          bufferSize: _mpvBuffers.playerBufferBytes,
         ),
       );
       _player = player;
@@ -289,6 +302,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _configureNativeMpv({required bool hardwareDecode}) async {
+    if (_isDisposing || !mounted) return;
     try {
       final platform = _player?.platform;
       if (platform is! NativePlayer) return;
@@ -297,11 +311,11 @@ class _PlayerPageState extends State<PlayerPage> {
       final spec = _aspectSpec;
       final properties = <String, String>{
         'cache': 'yes',
-        'cache-secs': '60',
-        'demuxer-max-bytes': '134217728',
-        'demuxer-max-back-bytes': '33554432',
-        'demuxer-readahead-secs': '60',
-        'stream-buffer-size': '2097152',
+        'cache-secs': _mpvBuffers.cacheSecs.toString(),
+        'demuxer-max-bytes': _mpvBuffers.demuxerMaxBytes.toString(),
+        'demuxer-max-back-bytes': _mpvBuffers.demuxerBackBytes.toString(),
+        'demuxer-readahead-secs': _mpvBuffers.cacheSecs.toString(),
+        'stream-buffer-size': _mpvBuffers.streamBufferBytes.toString(),
         'network-timeout': '20',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
@@ -313,14 +327,24 @@ class _PlayerPageState extends State<PlayerPage> {
       };
 
       for (final entry in properties.entries) {
-        try {
-          await platform.setProperty(entry.key, entry.value);
-        } catch (_) {
-          // Ignore individual mpv properties unsupported on a given platform.
-        }
+        await _setMpvProperty(platform, entry.key, entry.value);
+        if (_isDisposing || !mounted) return;
       }
-    } catch (_) {
-      // Safe fallback if native player is unavailable (e.g. web/tests).
+    } catch (e) {
+      debugPrint('[PlayerPage] mpv tuning failed: ${e.runtimeType}');
+    }
+  }
+
+  Future<void> _setMpvProperty(
+    NativePlayer platform,
+    String key,
+    String value,
+  ) async {
+    if (_isDisposing || !mounted) return;
+    try {
+      await platform.setProperty(key, value);
+    } catch (e) {
+      debugPrint('[PlayerPage] mpv $key failed: ${e.runtimeType}');
     }
   }
 
@@ -506,26 +530,26 @@ class _PlayerPageState extends State<PlayerPage> {
     if (player == null) return;
     _subs.add(
       player.stream.playing.listen((playing) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         _playing.value = playing;
       }),
     );
     _subs.add(
       player.stream.buffering.listen((buffering) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         _isBuffering = buffering;
         _publishBufferStatus();
       }),
     );
     _subs.add(
       player.stream.buffer.listen((buf) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         _onBuffer(buf);
       }),
     );
     _subs.add(
       player.stream.bufferingPercentage.listen((pct) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
           _bufferingPercent = pct;
           _publishBufferStatus();
@@ -534,13 +558,13 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.position.listen((pos) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         _onPosition(pos);
       }),
     );
     _subs.add(
       player.stream.duration.listen((dur) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         if (dur.inMilliseconds > 0) {
           _hasReceivedValidPlayback = true;
         }
@@ -560,13 +584,13 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.volume.listen((vol) {
-        if (!mounted || _isNativeEdrActive) return;
+        if (_isDisposing || !mounted || _isNativeEdrActive) return;
         setState(() => _volume = vol);
       }),
     );
     _subs.add(
       player.stream.completed.listen((completed) {
-        if (!mounted || _isNativeEdrActive || !completed || widget.isLiveMode) {
+        if (_isDisposing || !mounted || _isNativeEdrActive || !completed || widget.isLiveMode) {
           return;
         }
         if (_hasNextEpisode) {
@@ -576,7 +600,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.videoParams.listen((vp) {
-        if (!mounted) return;
+        if (_isDisposing || !mounted) return;
         if (widget.isLiveMode && (vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
           _hasReceivedValidPlayback = true;
           _liveConnectWatchdog?.cancel();
@@ -592,7 +616,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _subs.add(
       player.stream.error.listen((err) {
-        if (!mounted || err.trim().isEmpty) return;
+        if (_isDisposing || !mounted || err.trim().isEmpty) return;
         if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
           debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: $err');
           return;
@@ -610,7 +634,10 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _scheduleDoviSync() {
-    _doviSyncQueue = _doviSyncQueue.then((_) => _syncDoviCorrection()).catchError((_) {});
+    if (_isDisposing || !mounted) return;
+    _doviSyncQueue = _doviSyncQueue.then((_) => _syncDoviCorrection()).catchError(
+      (Object e) => debugPrint('[PlayerPage] Dolby sync failed: ${e.runtimeType}'),
+    );
   }
 
   DoviDetectionInput _buildDoviDetectionInput() {
@@ -637,7 +664,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _handleNativeEdrMethodCall(MethodCall call) async {
-    if (!mounted || call.method != 'onState') return;
+    if (_isDisposing || !mounted || call.method != 'onState') return;
     final args = call.arguments;
     if (args is! Map) return;
     if (!_isNativeEdrActive) return;
@@ -679,8 +706,10 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!_isApple) return;
     try {
       await _nativeEdrChannel.invokeMethod<void>('dispose');
-    } catch (_) {}
-    if (mounted && _isNativeEdrActive) {
+    } catch (e) {
+      debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+    }
+    if (!_isDisposing && mounted && _isNativeEdrActive) {
       setState(() => _isNativeEdrActive = false);
     } else {
       _isNativeEdrActive = false;
@@ -699,13 +728,16 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _openInNativeAppleEdr({required int positionMs}) async {
-    if (!_isApple) return;
+    if (_isDisposing || !mounted || !_isApple) return;
     final streamUrl = _resolveNativeEdrStreamUrl();
     if (streamUrl.isEmpty) return;
 
     try {
       await _player?.pause();
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[PlayerPage] pause failed: ${e.runtimeType}');
+    }
+    if (_isDisposing || !mounted) return;
 
     _hasReceivedValidPlayback = false;
     _nativeEdrTimeoutTimer?.cancel();
@@ -725,6 +757,7 @@ class _PlayerPageState extends State<PlayerPage> {
       await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
         'mode': _aspectSpec.appleVideoGravity,
       });
+      if (_isDisposing || !mounted) return;
       await _nativeEdrChannel.invokeMethod<void>('open', {
         'url': streamUrl,
         'headers': headers,
@@ -733,6 +766,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'volume': _volume,
         'autoplay': true,
       });
+      if (_isDisposing || !mounted) return;
       _nativeEdrTimeoutTimer = Timer(const Duration(seconds: 10), () {
         if (mounted && _isNativeEdrActive && !_hasReceivedValidPlayback) {
           unawaited(
@@ -742,24 +776,25 @@ class _PlayerPageState extends State<PlayerPage> {
           );
         }
       });
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[PlayerPage] EDR open failed: ${e.runtimeType}');
       await _fallbackFromNativeEdrToMpv(
         reason: '原生 EDR 启动失败，已切换至 GPU 校色',
       );
     }
   }
 
-  Future<void> _fallbackFromNativeEdrToMpv({required String reason}) async {
+  Future<void> _resumeMpvFromNativeEdr() async {
+    if (_isDisposing || !mounted) return;
     final resumeMs = _position.inMilliseconds;
-    _nativeEdrFailed = true;
     await _disposeNativeEdrPlayer();
-    if (!mounted) return;
+    if (_isDisposing || !mounted) return;
     _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
     final url = _activeStreamUrl;
     if (url != null && url.isNotEmpty) {
       _streamErrorSelfHeal.clear();
       await _mpvTuningFuture;
-      if (!mounted) return;
+      if (_isDisposing || !mounted) return;
       await _player?.open(
         Media(
           url,
@@ -767,27 +802,40 @@ class _PlayerPageState extends State<PlayerPage> {
               _activeStreamHeaders.isNotEmpty ? _activeStreamHeaders : null,
         ),
       );
-      if (!mounted) return;
+      if (_isDisposing || !mounted) return;
       await _player?.setRate(_speed);
+      if (_isDisposing || !mounted) return;
       await _player?.setVolume(_volume);
+      if (_isDisposing || !mounted) return;
       await _applyAspectToUnderlyingEngines(_aspectSpec);
+      if (_isDisposing || !mounted) return;
       _syncVideoViewAspectParameters(_aspectSpec);
     }
-    if (!mounted) return;
+  }
+
+  Future<void> _fallbackFromNativeEdrToMpv({required String reason}) async {
+    if (_isDisposing || !mounted) return;
+    _nativeEdrFailed = true;
+    await _resumeMpvFromNativeEdr();
+    if (_isDisposing || !mounted) return;
     _showHudHint(reason);
     _scheduleDoviSync();
   }
 
   Future<void> _syncDoviCorrection() async {
-    if (!mounted) return;
+    if (_isDisposing || !mounted) return;
     if (widget.isLiveMode) return;
 
-    final input = _buildDoviDetectionInput();
-    final targetEngine = DoviP5Shader.selectEngine(
-      input,
-      isApple: _isApple,
-      preference: _doviPref,
-    );
+    final seq = _loadSeq;
+    final requireProfile5 = CupoDeviceProfile.isConstrainedTvOrLowMem &&
+        _doviPref == DoviEnginePreference.auto;
+    final targetEngine = requireProfile5 && _doviContainerProfile != 5
+        ? ActiveDoviEngine.none
+        : DoviP5Shader.selectEngine(
+            _buildDoviDetectionInput(),
+            isApple: _isApple,
+            preference: _doviPref,
+          );
 
     if (targetEngine == ActiveDoviEngine.nativeAppleEdr) {
       if (!_isNativeEdrActive && (_activeStreamUrl?.isNotEmpty ?? false)) {
@@ -802,28 +850,8 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     if (_isNativeEdrActive) {
-      final resumeMs = _position.inMilliseconds;
-      await _disposeNativeEdrPlayer();
-      if (!mounted) return;
-      _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
-      final url = _activeStreamUrl;
-      if (url != null && url.isNotEmpty) {
-        _streamErrorSelfHeal.clear();
-        await _mpvTuningFuture;
-        if (!mounted) return;
-        await _player?.open(
-          Media(
-            url,
-            httpHeaders:
-                _activeStreamHeaders.isNotEmpty ? _activeStreamHeaders : null,
-          ),
-        );
-        if (!mounted) return;
-        await _player?.setRate(_speed);
-        await _player?.setVolume(_volume);
-        await _applyAspectToUnderlyingEngines(_aspectSpec);
-        _syncVideoViewAspectParameters(_aspectSpec);
-      }
+      await _resumeMpvFromNativeEdr();
+      if (_isDisposing || !mounted) return;
     }
 
     final platform = _player?.platform;
@@ -843,44 +871,37 @@ class _PlayerPageState extends State<PlayerPage> {
           colormatrix: _mpvColorMatrix,
           colorlevels: _mpvColorLevels,
         );
-        if (!mounted) {
-          try {
-            if (file.existsSync()) file.deleteSync();
-          } catch (_) {}
+        if (_isDisposing || !mounted || seq != _loadSeq) {
+          _deleteShader(file);
           return;
         }
         final prevFile = _tempDoviShaderFile;
         _tempDoviShaderFile = file;
         if (prevFile != null && prevFile.path != file.path) {
-          try {
-            if (prevFile.existsSync()) prevFile.deleteSync();
-          } catch (_) {}
+          _deleteShader(prevFile);
         }
 
         if (!kIsWeb && Platform.isAndroid && storage.hardwareDecode) {
-          try {
-            await platform.setProperty('hwdec', 'mediacodec-copy');
-          } catch (_) {}
+          await _setMpvProperty(platform, 'hwdec', 'mediacodec-copy');
+          if (_isDisposing || !mounted || seq != _loadSeq) return;
         }
-        try {
-          await platform.setProperty('glsl-shaders', file.path);
-        } catch (_) {}
+        await _setMpvProperty(platform, 'glsl-shaders', file.path);
+        if (_isDisposing || !mounted) return;
       } else {
-        try {
-          await platform.setProperty('glsl-shaders', '');
-        } catch (_) {}
+        await _setMpvProperty(platform, 'glsl-shaders', '');
+        if (_isDisposing || !mounted) return;
         if (!kIsWeb && Platform.isAndroid) {
-          try {
-            await platform.setProperty(
-              'hwdec',
-              storage.hardwareDecode ? 'auto-safe' : 'no',
-            );
-          } catch (_) {}
+          await _setMpvProperty(
+            platform,
+            'hwdec',
+            storage.hardwareDecode ? 'auto-safe' : 'no',
+          );
+          if (_isDisposing || !mounted) return;
         }
       }
     }
 
-    if (mounted) {
+    if (!_isDisposing && mounted && seq == _loadSeq) {
       setState(() => _activeDoviEngine = targetEngine);
     }
   }
@@ -946,24 +967,30 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _togglePlayOrPause() async {
+    if (_isDisposing || !mounted) return;
     _liveConnectWatchdog?.cancel();
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>(_isPlaying ? 'pause' : 'play');
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+      }
       return;
     }
     await _player?.playOrPause();
   }
 
   Future<void> _seekToPosition(Duration target) async {
+    if (_isDisposing || !mounted) return;
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>(
           'seekTo',
           {'positionMs': target.inMilliseconds},
         );
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+      }
       return;
     }
     _streamErrorSelfHeal.reanchor(target);
@@ -971,23 +998,29 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _setPlaybackRate(double rate) async {
+    if (_isDisposing || !mounted) return;
     setState(() => _speed = rate);
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setSpeed', {'speed': rate});
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+      }
       return;
     }
     await _player?.setRate(rate);
   }
 
   Future<void> _setPlaybackVolume(double v) async {
+    if (_isDisposing || !mounted) return;
     final clamped = v.clamp(0.0, 100.0);
     setState(() => _volume = clamped);
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setVolume', {'volume': clamped});
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+      }
       return;
     }
     await _player?.setVolume(clamped);
@@ -1133,7 +1166,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _enterImmersiveIfMobile() {
-    if (!_isMobile) return;
+    if (!_shouldManageMobileOrientation) return;
     SystemChrome.setPreferredOrientations(const [
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
@@ -1142,7 +1175,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _restoreMobileOrientation() {
-    if (!_isMobile) return;
+    if (!_shouldManageMobileOrientation) return;
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations(const []);
   }
@@ -1175,22 +1208,29 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   void dispose() {
+    _isDisposing = true;
+    ++_loadSeq;
+    _statsTimer?.cancel();
+    _statsTimer = null;
     _osdTimer?.cancel();
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
     _liveConnectWatchdog?.cancel();
     _liveZapDebouncer.cancel();
     _nativeEdrTimeoutTimer?.cancel();
-    _persistWatchProgress();
-    if (_isApple) {
-      _nativeEdrChannel.setMethodCallHandler(null);
-      unawaited(_nativeEdrChannel.invokeMethod<void>('dispose').catchError((_) {}));
-    }
-    unawaited(_releaseActiveProxy(notify: false));
     for (final sub in _subs) {
-      sub.cancel();
+      unawaited(sub.cancel());
     }
     _subs.clear();
+    unawaited(_persistWatchProgress());
+    unawaited(_releaseActiveProxy(notify: false));
+    if (_isApple && !widget.testDisableNativePlayer) {
+      _nativeEdrChannel.setMethodCallHandler(null);
+      unawaited(_disposeNativeEdrPlayer());
+    }
+    final player = _player;
+    _player = null;
+    _videoController = null;
     _timeline.dispose();
     _bufferStatus.dispose();
     _telemetry.dispose();
@@ -1200,13 +1240,6 @@ class _PlayerPageState extends State<PlayerPage> {
     _osdAspectFocusNode.dispose();
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
-    final shaderFile = _tempDoviShaderFile;
-    _tempDoviShaderFile = null;
-    if (shaderFile != null) {
-      try {
-        if (shaderFile.existsSync()) shaderFile.deleteSync();
-      } catch (_) {}
-    }
     if (_isDesktop && _enteredDesktopFullscreen) {
       try {
         final win = WindowManager.instance.getCurrent();
@@ -1217,8 +1250,44 @@ class _PlayerPageState extends State<PlayerPage> {
         // Ignore on exit.
       }
     }
-    _player?.dispose();
     super.dispose();
+    // Let Video finish detaching its surface before touching the native handle.
+    if (player != null) {
+      unawaited(Future<void>.microtask(() => _releasePlayer(player)));
+    }
+  }
+
+  Future<void> _releasePlayer(Player player) async {
+    try {
+      await _mpvTuningFuture;
+    } catch (e) {
+      debugPrint('[PlayerPage] tuning shutdown: ${e.runtimeType}');
+    }
+    try {
+      await _doviSyncQueue;
+    } catch (e) {
+      debugPrint('[PlayerPage] Dolby shutdown: ${e.runtimeType}');
+    }
+    try {
+      await player.stop();
+    } catch (e) {
+      debugPrint('[PlayerPage] stop failed: ${e.runtimeType}');
+    }
+    try {
+      await player.dispose();
+    } catch (e) {
+      debugPrint('[PlayerPage] dispose failed: ${e.runtimeType}');
+    }
+    final shader = _tempDoviShaderFile;
+    if (shader != null) _deleteShader(shader);
+  }
+
+  void _deleteShader(File file) {
+    try {
+      if (file.existsSync()) file.deleteSync();
+    } on FileSystemException catch (e) {
+      debugPrint('[PlayerPage] shader cleanup failed: ${e.runtimeType}');
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1264,7 +1333,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _loadCurrentMedia() async {
-    if (!mounted) return;
+    if (_isDisposing || !mounted) return;
     if (widget.isLiveMode) {
       await _loadCurrentLiveChannel();
       return;
@@ -1304,6 +1373,7 @@ class _PlayerPageState extends State<PlayerPage> {
     });
 
     await _releaseActiveProxy();
+    if (_isDisposing || !mounted || seq != _loadSeq) return;
 
     try {
       final stream = await widget.sourceManager.resolveEpisodeStream(
@@ -1311,7 +1381,7 @@ class _PlayerPageState extends State<PlayerPage> {
         siteKey: widget.vod?.siteKey,
         playFlag: _currentSource?.name,
       );
-      if (!mounted || seq != _loadSeq) return;
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
 
       final variants = stream.variants.isNotEmpty
           ? stream.variants
@@ -1341,7 +1411,7 @@ class _PlayerPageState extends State<PlayerPage> {
         preservePosition: false,
       );
     } on PanAuthRequiredException catch (e) {
-      if (!mounted || seq != _loadSeq) return;
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
       _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
@@ -1350,7 +1420,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _showOsd = true;
       });
     } catch (e) {
-      if (!mounted || seq != _loadSeq) return;
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
       final providerLabel = switch (ep.panProvider) {
         'quark' => '夸克网盘',
         'uc' => 'UC 网盘',
@@ -1376,6 +1446,7 @@ class _PlayerPageState extends State<PlayerPage> {
     bool forceBypassProxy = false,
     bool isAutoFallback = false,
   }) async {
+    if (_isDisposing || !mounted) return;
     if (index < 0 || index >= _variants.length) return;
     final activeSeq = seq ?? ++_loadSeq;
     _statsTimer?.cancel();
@@ -1397,7 +1468,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _mpvHwPixelFormat = null;
     _appliedDoviShaderKey = null;
     await _disposeNativeEdrPlayer();
-    if (!mounted || activeSeq != _loadSeq) return;
+    if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
 
     if (preservePosition && _position.inMilliseconds > 2000) {
       _pendingSeekMs = _position.inMilliseconds;
@@ -1431,14 +1502,15 @@ class _PlayerPageState extends State<PlayerPage> {
     });
 
     await _releaseActiveProxy();
+    if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
 
     final ep = _currentEpisode;
     final epFileName = (ep != null && ep.panFileName.isNotEmpty)
         ? ep.panFileName
         : ep?.name;
 
-    final prepared =
-        await widget.sourceManager.panResolver.prepareStreamForPlayback(
+    final resolver = widget.sourceManager.panResolver;
+    final prepared = await resolver.prepareStreamForPlayback(
       url: variant.url,
       headers: variant.headers,
       qualityLabel: variant.label,
@@ -1448,9 +1520,8 @@ class _PlayerPageState extends State<PlayerPage> {
       isVip: variant.isVip,
     );
 
-    if (!mounted || activeSeq != _loadSeq) {
-      await widget.sourceManager.panResolver
-          .releaseProxyStream(prepared.proxyToken);
+    if (_isDisposing || !mounted || activeSeq != _loadSeq) {
+      await resolver.releaseProxyStream(prepared.proxyToken);
       return;
     }
 
@@ -1472,7 +1543,7 @@ class _PlayerPageState extends State<PlayerPage> {
             const Duration(seconds: 4),
             onTimeout: () => ProxyStreamStats.empty,
           );
-      if (!mounted || activeSeq != _loadSeq) return;
+      if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
       _doviContainer = probeStats.container;
       _doviContainerProfile = probeStats.doviProfile;
     }
@@ -1491,7 +1562,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     if (initialEngine == ActiveDoviEngine.nativeAppleEdr) {
       await _openInNativeAppleEdr(positionMs: _pendingSeekMs);
-      if (!mounted || activeSeq != _loadSeq) return;
+      if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
       if (preservePosition) {
         _showHudHint('已切换至 ${variant.label}');
       }
@@ -1501,7 +1572,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     await _mpvTuningFuture;
-    if (!mounted || activeSeq != _loadSeq) return;
+    if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
 
     final player = _player;
     if (player != null) {
@@ -1511,10 +1582,10 @@ class _PlayerPageState extends State<PlayerPage> {
           httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
         ),
       );
-      if (!mounted || activeSeq != _loadSeq) return;
+      if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
       _scheduleDoviSync();
       await player.setRate(_speed);
-      if (!mounted || activeSeq != _loadSeq) return;
+      if (_isDisposing || !mounted || activeSeq != _loadSeq) return;
     }
     if (preservePosition) {
       _showHudHint('已切换至 ${variant.label}');
@@ -1549,6 +1620,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _loadCurrentLiveChannel({bool isAutoFailover = false}) async {
+    if (_isDisposing || !mounted) return;
     final seq = ++_loadSeq;
     _liveConnectWatchdog?.cancel();
     final ch = _currentLiveChannel;
@@ -1593,7 +1665,7 @@ class _PlayerPageState extends State<PlayerPage> {
     await _releaseActiveProxy();
     try {
       await _mpvTuningFuture;
-      if (!mounted || seq != _loadSeq) return;
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
       final testOpen = widget.testOnLiveOpen;
       if (widget.testDisableNativePlayer && testOpen != null) {
         await testOpen(url);
@@ -1605,7 +1677,7 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         );
       }
-      if (!mounted || seq != _loadSeq) return;
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
       _publishBufferStatus();
       _scheduleOsdAutoHide();
@@ -1615,13 +1687,13 @@ class _PlayerPageState extends State<PlayerPage> {
       // untried line so the user never stares at an endless spinner.
       if (ch.urls.length > 1) {
         _liveConnectWatchdog = Timer(const Duration(seconds: 12), () {
-          if (!mounted || seq != _loadSeq || _hasReceivedValidPlayback) return;
+          if (_isDisposing || !mounted || seq != _loadSeq || _hasReceivedValidPlayback) return;
           if (_errorMessage.isNotEmpty) return;
           _tryAutoFallbackOnError('连接超时');
         });
       }
     } catch (e) {
-      if (!mounted || seq != _loadSeq) return;
+      if (_isDisposing || !mounted || seq != _loadSeq) return;
       if (_tryAutoFallbackOnError(e.toString(), fromOpenCatch: true)) {
         return;
       }
@@ -2150,6 +2222,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               borderRadius: 10,
                               backgroundColor: CupoColors.surfaceElevated,
                               onSelect: () {
+                                if (_isDisposing || !mounted) return;
                                 _player?.setAudioTrack(audioTracks[i]);
                                 Navigator.of(ctx).pop();
                               },
@@ -2179,6 +2252,7 @@ class _PlayerPageState extends State<PlayerPage> {
                           borderRadius: 10,
                           backgroundColor: CupoColors.surfaceElevated,
                           onSelect: () {
+                            if (_isDisposing || !mounted) return;
                             _player?.setSubtitleTrack(SubtitleTrack.no());
                             Navigator.of(ctx).pop();
                           },
@@ -2193,6 +2267,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             borderRadius: 10,
                             backgroundColor: CupoColors.surfaceElevated,
                             onSelect: () {
+                              if (_isDisposing || !mounted) return;
                               _player?.setSubtitleTrack(track);
                               Navigator.of(ctx).pop();
                             },
@@ -2461,17 +2536,23 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _applyAspectToUnderlyingEngines(PlayerAspectSpec spec) async {
+    if (_isDisposing || !mounted) return;
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
           'mode': spec.appleVideoGravity,
         });
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[PlayerPage] EDR channel failed: ${e.runtimeType}');
+      }
       return;
     }
     final platform = _player?.platform;
     if (platform is NativePlayer) {
-      await PlayerAspectSpec.applyToMpv(platform.setProperty, spec);
+      await PlayerAspectSpec.applyToMpv(
+        (key, value) => _setMpvProperty(platform, key, value),
+        spec,
+      );
     }
   }
 

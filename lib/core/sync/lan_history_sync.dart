@@ -49,14 +49,24 @@ class LanHistorySync extends ChangeNotifier {
   }
 
   static void _networkError(Object error) {
-    if (error is! IOException) throw error;
+    debugPrint('[LanHistorySync] network stream error: ${error.runtimeType}');
   }
+
+  @visibleForTesting
+  static void debugNetworkError(Object error) => _networkError(error);
 
   Future<void> start() async {
     if (_disposed || _client != null || !storage.lanHistorySyncEnabled) return;
-    final client = _client = HttpClient()
-      ..connectionTimeout = _timeout
-      ..findProxy = (_) => 'DIRECT';
+    final HttpClient client;
+    try {
+      client = HttpClient()
+        ..connectionTimeout = _timeout
+        ..findProxy = (_) => 'DIRECT';
+    } catch (error) {
+      _networkError(error);
+      return;
+    }
+    _client = client;
     try {
       final id = await storage.getOrCreateLanSyncDeviceId();
       if (_client != client) return;
@@ -68,7 +78,8 @@ class LanHistorySync extends ChangeNotifier {
       }
       _server = server..idleTimeout = _timeout;
       server.listen((r) => _serve(r, client), onError: _networkError);
-    } on IOException {
+    } catch (error) {
+      _networkError(error);
       if (_client == client) await stop();
       return;
     }
@@ -88,12 +99,17 @@ class LanHistorySync extends ChangeNotifier {
       socket.broadcastEnabled = broadcast;
       socket.listen((event) {
         if (event != RawSocketEvent.read || _udp != socket) return;
-        Datagram? packet;
-        while ((packet = socket.receive()) != null) {
-          _discover(packet!);
+        try {
+          Datagram? packet;
+          while ((packet = socket.receive()) != null) {
+            _discover(packet!);
+          }
+        } catch (error) {
+          _networkError(error);
         }
       }, onError: _networkError);
-    } on IOException {
+    } catch (error) {
+      _networkError(error);
       // HTTP direct sync remains usable when the OS denies UDP broadcast.
       if (_client != client) return;
       _udp?.close();
@@ -156,8 +172,8 @@ class LanHistorySync extends ChangeNotifier {
         InternetAddress('255.255.255.255'),
         discoveryPort,
       );
-    } on SocketException {
-      // The next pulse retries after a network change.
+    } catch (error) {
+      _networkError(error);
     }
   }
 

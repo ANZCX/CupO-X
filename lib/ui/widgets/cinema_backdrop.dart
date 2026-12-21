@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/metadata/media_meta_service.dart';
 import '../../core/models/media_meta.dart';
+import '../../core/utils/device_profile.dart';
 import '../theme/cupo_theme.dart';
 
 /// 1:1 Flutter replica of CupO 2.0.4+'s signature top-right 16:9 cinema stage
@@ -285,9 +286,16 @@ class _ModeALandscapeStill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final constrained =
+        CupoDeviceProfile.isTvMode(context) ||
+        CupoDeviceProfile.isLowMemoryAndroid;
+    final width =
+        MediaQuery.sizeOf(context).width *
+        MediaQuery.devicePixelRatioOf(context);
     return SizedBox.expand(
       child: CachedNetworkImage(
         imageUrl: url,
+        memCacheWidth: width.ceil().clamp(1, constrained ? 720 : 1280),
         httpHeaders: MediaMetaService.imageHeadersFor(url),
         width: double.infinity,
         height: double.infinity,
@@ -319,6 +327,9 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
       return const _AmbientFallbackGradient();
     }
 
+    final constrained =
+        CupoDeviceProfile.isTvMode(context) ||
+        CupoDeviceProfile.isLowMemoryAndroid;
     final headers = MediaMetaService.imageHeadersFor(posterUrl);
     final posterHeight = compact ? 156.0 : (isWide ? 228.0 : 186.0);
     final posterWidth = posterHeight * 2 / 3;
@@ -326,22 +337,24 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Blurred soft ambient glow derived from the poster
-        ClipRect(
-          child: ImageFiltered(
-            imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-            child: Opacity(
-              opacity: 0.42,
-              child: CachedNetworkImage(
-                imageUrl: posterUrl,
-                httpHeaders: headers,
-                fit: BoxFit.cover,
-                placeholder: (_, _) => const _AmbientFallbackGradient(),
-                errorWidget: (_, _, _) => const _AmbientFallbackGradient(),
+        if (constrained)
+          const _AmbientFallbackGradient()
+        else
+          ClipRect(
+            child: ImageFiltered(
+              imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+              child: Opacity(
+                opacity: 0.42,
+                child: CachedNetworkImage(
+                  imageUrl: posterUrl,
+                  httpHeaders: headers,
+                  fit: BoxFit.cover,
+                  placeholder: (_, _) => const _AmbientFallbackGradient(),
+                  errorWidget: (_, _, _) => const _AmbientFallbackGradient(),
+                ),
               ),
             ),
           ),
-        ),
         // Crisp original-aspect 2:3 vertical poster card (never stretched)
         Align(
           alignment: isWide ? Alignment.centerRight : Alignment.topRight,
@@ -370,6 +383,7 @@ class _ModeBVerticalPosterStage extends StatelessWidget {
                 child: CachedNetworkImage(
                   imageUrl: posterUrl,
                   httpHeaders: headers,
+                  memCacheWidth: constrained ? 320 : 480,
                   fit: BoxFit.cover,
                   placeholder: (_, _) => Container(color: CupoColors.surface),
                   errorWidget: (_, _, _) => Container(

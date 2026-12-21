@@ -22,6 +22,15 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
   await CupoDeviceProfile.init();
+  final constrained = CupoDeviceProfile.isConstrainedTvOrLowMem;
+  if (constrained) {
+    final limits = CupoDeviceProfile.recommendedImageCacheLimits(
+      isConstrained: constrained,
+    );
+    PaintingBinding.instance.imageCache
+      ..maximumSize = limits.maxCount
+      ..maximumSizeBytes = limits.maxBytes;
+  }
 
   // Configure obsidian system chrome on mobile & desktop window on macOS/Windows.
   SystemChrome.setSystemUIOverlayStyle(
@@ -42,7 +51,20 @@ Future<void> main() async {
     storage: storage,
     httpClient: httpClient,
   );
-  final streamProxy = LocalStreamProxy(dohResolver: httpClient.dohResolver);
+  final streamProxy = constrained
+      ? LocalStreamProxy(
+          dohResolver: httpClient.dohResolver,
+          maxMemoryBytes: 14 * 1024 * 1024,
+          hotCacheMaxBytes: 4 * 1024 * 1024,
+          hlsCacheMaxBytes: 6 * 1024 * 1024,
+          maxConcurrency: 6,
+          multiMirrorConcurrency: 8,
+          nonVipConcurrency: 8,
+          quarkNonVipConcurrency: 10,
+          quarkNonVipPeakConcurrency: 8,
+          maxBufferedChunks: 12,
+        )
+      : LocalStreamProxy(dohResolver: httpClient.dohResolver);
   final panResolver = PanResolver(
     storage: storage,
     httpClient: httpClient,

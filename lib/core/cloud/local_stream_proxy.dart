@@ -305,11 +305,19 @@ class LocalStreamProxy {
 
   int _currentBufferedBytes = 0;
   int _peakBufferedBytes = 0;
+  int _totalActiveInFlightBytes = 0;
+  int _currentTotalMemoryBytes = 0;
+  int _peakTotalMemoryBytes = 0;
 
   bool get isRunning => _server != null && !_disposed;
   int? get port => _server?.port;
   int get currentBufferedBytes => _currentBufferedBytes;
   int get peakBufferedBytes => _peakBufferedBytes;
+
+  /// Sum of session buffers, outstanding Range reservations and both caches.
+  /// A shared block counts against each budget that retains it.
+  int get currentTotalMemoryBytes => _currentTotalMemoryBytes;
+  int get peakTotalMemoryBytes => _peakTotalMemoryBytes;
 
   /// Returns true when [url] belongs to Quark or UC Cloud Drive CDN/API hosts
   /// where non-VIP original downloads enforce strict concurrency & UID caps.
@@ -974,6 +982,7 @@ class LocalStreamProxy {
         : hedgeMinBytesPerSecond;
 
     _streams[token] = _RegisteredStream(
+      onCacheChanged: _recomputeMemoryStats,
       token: token,
       upstreamUrl: upstreamUrl,
       mirrorUrls: uniqueMirrors,
@@ -1125,16 +1134,21 @@ class LocalStreamProxy {
   }
 
   void _recomputeMemoryStats() {
-    var total = 0;
+    var buffered = 0;
+    var inFlight = 0;
+    var cached = 0;
     for (final entry in _streams.values) {
+      cached += entry.hotCacheBytes + entry.hlsCacheBytes;
       for (final session in entry.sessions) {
-        total += session.cachedBytes;
+        buffered += session.cachedBytes;
+        inFlight += session._inFlightBytes;
       }
     }
-    _currentBufferedBytes = total;
-    if (total > _peakBufferedBytes) {
-      _peakBufferedBytes = total;
-    }
+    _currentBufferedBytes = buffered;
+    _peakBufferedBytes = max(_peakBufferedBytes, buffered);
+    _totalActiveInFlightBytes = inFlight;
+    _currentTotalMemoryBytes = buffered + inFlight + cached;
+    _peakTotalMemoryBytes = max(_peakTotalMemoryBytes, _currentTotalMemoryBytes);
   }
 
   // ---------------------------------------------------------------------------
@@ -2783,6 +2797,7 @@ class _DoviProbe {
 
 class _RegisteredStream {
   _RegisteredStream({
+    required this.onCacheChanged,
     required this.token,
     required this.upstreamUrl,
     required List<String> mirrorUrls,
@@ -2820,6 +2835,7 @@ class _RegisteredStream {
     }
   }
 
+  final void Function() onCacheChanged;
   final String token;
   final String upstreamUrl;
   final List<_MirrorState> mirrors;
@@ -2956,6 +2972,7 @@ class _RegisteredStream {
       }
     }
     if (hlsCacheBytes < 0) hlsCacheBytes = 0;
+    onCacheChanged();
   }
 
   ({_MirrorState mirror, int index}) acquireMirrorForAttempt({
@@ -3131,6 +3148,7 @@ class _RegisteredStream {
       hotCacheBytes -= removed.bytes.length;
     }
     if (hotCacheBytes < 0) hotCacheBytes = 0;
+    onCacheChanged();
   }
 
   /// Advances [fromOffset] past any contiguous bytes already held in
@@ -3472,21 +3490,21 @@ class _RangeSession {
 
     final allowedConcurrency =
         min(entry.streamConcurrencyCap, max(1, entry.effectiveConcurrency));
-    final windowChunks = max(
-      entry.effectiveMaxBufferedChunks,
-      allowedConcurrency + 4,
-    );
+    final windowChunks = proxy.hasCustomMaxBufferedChunks
+        ? entry.effectiveMaxBufferedChunks
+        : max(entry.effectiveMaxBufferedChunks, allowedConcurrency + 4);
 
     while (!_cancelToken.isCancelled &&
         !_allScheduled &&
         _nextScheduleIndex < _nextWriteIndex + windowChunks) {
       final idx = _nextScheduleIndex;
-      final pieceSize = _pieceSizeFor(idx);
+      final pieceSize = min(_pieceSizeFor(idx), proxy.maxMemoryBytes);
       final vStart = _nextScheduleOffset;
       final vEnd = min(vStart + pieceSize - 1, reqEnd);
       final len = vEnd - vStart + 1;
 
-      final projected = proxy.currentBufferedBytes + _inFlightBytes + len;
+      final projected =
+          proxy.currentBufferedBytes + proxy._totalActiveInFlightBytes + len;
       if (projected > proxy.maxMemoryBytes && idx > _nextWriteIndex) {
         break;
       }
@@ -3527,6 +3545,7 @@ class _RangeSession {
       inFlightCount++;
       entry.totalInFlight++;
       _inFlightBytes += len;
+      proxy._recomputeMemoryStats();
       unawaited(
         _downloadChunk(
           idx,
@@ -3538,6 +3557,14 @@ class _RangeSession {
     }
   }
 
+  void _finishChunk(int index, int expectedLen) {
+    inFlightCount--;
+    if (entry.totalInFlight > 0) entry.totalInFlight--;
+    _inFlightBytes -= expectedLen;
+    _inFlightChunks.remove(index);
+    proxy._recomputeMemoryStats();
+  }
+
   Future<void> _downloadChunk(
     int index,
     int upstreamStart,
@@ -3545,69 +3572,63 @@ class _RangeSession {
     int expectedLen,
   ) async {
     final startedMs = DateTime.now().millisecondsSinceEpoch;
+    final Uint8List data;
     try {
-      final data = await _fetchChunkWithHedging(
+      data = await _fetchChunkWithHedging(
         index,
         upstreamStart,
         upstreamEnd,
         expectedLen,
       );
-      final elapsedMs = max(1, DateTime.now().millisecondsSinceEpoch - startedMs);
-      inFlightCount--;
-      if (entry.totalInFlight > 0) entry.totalInFlight--;
-      _inFlightBytes = max(0, _inFlightBytes - expectedLen);
-      _inFlightChunks.remove(index);
-
-      if (_cancelToken.isCancelled || entry.disposed) {
-        entry.notifySessionsToPump();
-        return;
-      }
-
-      // Adaptive slow single-connection detection: if VIP tier is unknown and
-      // chunk 0 measures < 500 KB/s per connection, automatically switch
-      // remaining chunks into non-VIP high-concurrency 512 KB sprint mode!
-      if (index == 0 &&
-          entry.isVipAccount == null &&
-          !entry.isNonVipBoost &&
-          data.length >= 64 * 1024 &&
-          elapsedMs >= 150) {
-        final singleConnBps = data.length * 1000.0 / elapsedMs;
-        if (singleConnBps < LocalStreamProxy.adaptiveSlowSingleConnThresholdBps) {
-          entry.activateNonVipBoost(
-            allowChunkResize: !proxy.hasCustomChunkSize,
-            allowConcurrencyBoost: !proxy.hasCustomMaxConcurrency,
-            allowWindowBoost: !proxy.hasCustomMaxBufferedChunks,
-            allowHedgeRelax: !proxy.hasCustomHedgeConfig,
-          );
-        }
-      }
-
-      entry.putHotBlock(upstreamStart, data);
-      entry.recordChunkSuccess(data.length);
-
-      _completedChunks[index] = data;
-      cachedBytes += data.length;
-      proxy._recomputeMemoryStats();
-      _signalWaiter();
-      _pumpWorkers();
-      entry.notifySessionsToPump();
     } on _CancelledException {
-      inFlightCount--;
-      if (entry.totalInFlight > 0) entry.totalInFlight--;
-      _inFlightBytes = max(0, _inFlightBytes - expectedLen);
-      _inFlightChunks.remove(index);
+      _finishChunk(index, expectedLen);
       entry.notifySessionsToPump();
+      return;
     } catch (err) {
-      inFlightCount--;
-      if (entry.totalInFlight > 0) entry.totalInFlight--;
-      _inFlightBytes = max(0, _inFlightBytes - expectedLen);
-      _inFlightChunks.remove(index);
+      _finishChunk(index, expectedLen);
       if (!_cancelToken.isCancelled) {
         _fatalError = err;
         cancel(_RangeEnd.fatal);
       }
       entry.notifySessionsToPump();
+      return;
     }
+    if (_cancelToken.isCancelled || entry.disposed) {
+      _finishChunk(index, expectedLen);
+      entry.notifySessionsToPump();
+      return;
+    }
+
+    // Transfer the reservation to the completed window before pumping peers.
+    _completedChunks[index] = data;
+    cachedBytes += data.length;
+    _finishChunk(index, expectedLen);
+    final elapsedMs = max(1, DateTime.now().millisecondsSinceEpoch - startedMs);
+
+    // Adaptive slow single-connection detection: if VIP tier is unknown and
+    // chunk 0 measures < 500 KB/s per connection, automatically switch
+    // remaining chunks into non-VIP high-concurrency 512 KB sprint mode!
+    if (index == 0 &&
+        entry.isVipAccount == null &&
+        !entry.isNonVipBoost &&
+        data.length >= 64 * 1024 &&
+        elapsedMs >= 150) {
+      final singleConnBps = data.length * 1000.0 / elapsedMs;
+      if (singleConnBps < LocalStreamProxy.adaptiveSlowSingleConnThresholdBps) {
+        entry.activateNonVipBoost(
+          allowChunkResize: !proxy.hasCustomChunkSize,
+          allowConcurrencyBoost: !proxy.hasCustomMaxConcurrency,
+          allowWindowBoost: !proxy.hasCustomMaxBufferedChunks,
+          allowHedgeRelax: !proxy.hasCustomHedgeConfig,
+        );
+      }
+    }
+
+    entry.putHotBlock(upstreamStart, data);
+    entry.recordChunkSuccess(data.length);
+    _signalWaiter();
+    _pumpWorkers();
+    entry.notifySessionsToPump();
   }
 
   /// Wraps [_fetchChunkWithRetry] with Head-of-Line slow/stall hedging: if the
