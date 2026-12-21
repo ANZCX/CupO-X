@@ -8,6 +8,7 @@ import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/douban_discovery_engine.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/device_profile.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../pages/browse_page.dart';
@@ -178,6 +179,7 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
 
   @override
   void didHaveMemoryPressure() {
+    CrashBlackBox.instance.recordBreadcrumb('MEM', 'memory_pressure');
     debugPrint('[CupoShell] didHaveMemoryPressure: clearing imageCache & idle JS WebViews');
     PaintingBinding.instance.imageCache
       ..clear()
@@ -189,9 +191,11 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final sync = widget.sourceManager.lanHistorySync;
     if (state == AppLifecycleState.resumed) {
+      unawaited(CrashBlackBox.instance.markSessionActive());
       unawaited(sync.start());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached || state == AppLifecycleState.hidden) {
+      unawaited(CrashBlackBox.instance.markSessionInactive());
       unawaited(sync.stop());
     }
   }

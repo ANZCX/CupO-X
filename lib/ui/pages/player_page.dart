@@ -20,6 +20,7 @@ import '../../core/player/mpv_error_classifier.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/player/stream_throttle_guard.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/device_profile.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -251,6 +252,7 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void initState() {
     super.initState();
+    CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'enter mode=${widget.isLiveMode ? "live" : "vod"}');
     final storage = widget.sourceManager.storage;
     _speed = storage.defaultSpeed;
     _aspectMode = storage.aspectRatioMode;
@@ -1208,6 +1210,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   void dispose() {
+    CrashBlackBox.instance.recordBreadcrumb('PLAYER', 'dispose');
     _isDisposing = true;
     ++_loadSeq;
     _statsTimer?.cancel();

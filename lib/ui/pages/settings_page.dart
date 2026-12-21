@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io' show IOException, Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
@@ -16,6 +16,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/sources/subscription_loader.dart';
 import '../../core/storage/storage_service.dart';
 import '../../core/update/update_service.dart';
+import '../../core/utils/crash_blackbox.dart';
 import '../../core/utils/http_client.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
@@ -1204,6 +1205,14 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     const Divider(height: 28, color: CupoColors.hairline),
                     _buildAboutAndUpdateCard(),
+                    const SizedBox(height: 14),
+                    CupoFocusPill(label: '崩溃诊断日志', selected: false, onSelect: () async {
+                      await showDialog<void>(context: context, builder: (_) => const _CrashDiagnosticsDialog());
+                      if (mounted) setState(() {});
+                    }),
+                    if (CrashBlackBox.instance.hadAbnormalPreviousExit)
+                      const Text('检测到上次异常退出，可查看或扫码导出',
+                          style: TextStyle(fontSize: 13, color: CupoColors.textSecondary)),
                   ],
                 ),
               ),
@@ -2135,6 +2144,81 @@ class _CloudBindCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _CrashDiagnosticsDialog extends StatefulWidget {
+  const _CrashDiagnosticsDialog();
+
+  @override
+  State<_CrashDiagnosticsDialog> createState() => _CrashDiagnosticsDialogState();
+}
+
+class _CrashDiagnosticsDialogState extends State<_CrashDiagnosticsDialog> {
+  final box = CrashBlackBox.instance;
+  CrashDiagnosticsSnapshot? snapshot;
+  String status = '正在读取本机日志…';
+  late final server = LanPushServer(
+    onPush: (_) async => const LanPushResult(ok: false, message: '只读'),
+    crashReportProvider: () async => snapshot?.formatMarkdownReport() ?? '',
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load({bool clear = false}) async {
+    var message = clear ? '已清空应用日志，系统退出记录由 Android 管理' : '同一局域网扫码导出 · 关闭后链接失效';
+    try {
+      if (clear) {
+        setState(() { snapshot = null; status = '正在清空…'; });
+        await box.clearAllLogs();
+      } else {
+        final data = await box.collectDiagnostics();
+        if (!mounted) return;
+        setState(() { snapshot = data; status = '正在启动局域网导出…'; });
+        await server.start();
+        if (!mounted) { await server.stop(); return; }
+      }
+    } on IOException catch (e) {
+      debugPrint('[Crash] diagnostics: ${e.runtimeType}');
+      message = clear ? '部分日志未能清空' : '局域网不可用，可复制摘要';
+    }
+    final data = clear ? await box.collectDiagnostics() : snapshot;
+    if (mounted) setState(() { snapshot = data; status = message; });
+  }
+
+  @override
+  void dispose() {
+    unawaited(server.stop());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final url = server.crashUrl;
+    final summary = snapshot?.summary;
+    return AlertDialog(
+      backgroundColor: CupoColors.canvas,
+      title: const Text('崩溃诊断日志'),
+      scrollable: true,
+      content: SizedBox(width: 620, child: Wrap(spacing: 16, runSpacing: 10, children: [
+        if (url != null) QrImageView(data: url, size: 174, backgroundColor: Colors.white),
+        if (summary != null) SizedBox(width: 380, child: Text(summary, style: const TextStyle(fontSize: 13))),
+        Text(status, style: const TextStyle(fontSize: 14)),
+        if (url != null) Text(url, style: const TextStyle(fontSize: 12, color: CupoColors.textSecondary)),
+      ])),
+      actions: [
+        if (summary != null) CupoFocusPill(label: '复制摘要', selected: false, onSelect: () async {
+          await Clipboard.setData(ClipboardData(text: summary));
+          if (mounted) setState(() => status = '摘要已复制');
+        }),
+        if (summary != null) CupoFocusPill(label: '清空日志', selected: false, onSelect: () => _load(clear: true)),
+        CupoFocusPill(label: '关闭', selected: false, autofocus: true, onSelect: () => Navigator.pop(context)),
+      ],
     );
   }
 }

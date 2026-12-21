@@ -171,7 +171,16 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.29 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.30 · 跨平台原生 4K 影院'), findsOneWidget);
+    final diagnostics = find.text('崩溃诊断日志');
+    await tester.ensureVisible(diagnostics);
+    await tester.tap(diagnostics);
+    await tester.pumpAndSettle();
+    expect(find.text('复制摘要'), findsOneWidget);
+    expect(find.text('清空日志'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('复制摘要'), findsNothing);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',

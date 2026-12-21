@@ -3,6 +3,7 @@ package com.cupo.cupo_x
 import android.annotation.SuppressLint
 import android.annotation.TargetApi
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -29,13 +31,85 @@ import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
 import java.util.LinkedHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 private const val TAG = "CupoX"
 
+private val privateData = Regex(
+    """(?i)(?:[a-z][a-z0-9+.-]{0,20}://\S+|(?:cookie|authorization|bearer|token|secret|password|passwd|pwd|key|signature|sign|sig)["']?\s*[:=].*|(?:bearer|token)\s+\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<![\w:])(?=[\da-f:]*::|(?:[\da-f]{1,4}:){7})(?:[\da-f]{0,4}:){2,7}[\da-f]{0,4}(?![\w:]))"""
+)
+private fun redact(text: String) = privateData.replace(text, "<redacted>")
+private fun ActivityManager.memory() = ActivityManager.MemoryInfo().also { getMemoryInfo(it) }
+private fun javaCrashFile(context: Context) = File(context.filesDir, "cupox_native_crash.log")
+
+private fun installCrashHandler(app: Context) {
+    val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+    Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+        try {
+            val mem = (app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).memory()
+            val header = "${System.currentTimeMillis()} thread=${thread.name}\n" +
+                "availRamMb=${mem.availMem shr 20} totalRamMb=${mem.totalMem shr 20}\n"
+            // Keep exception types and frames, never arbitrary media/error messages.
+            val stack = Log.getStackTraceString(throwable).take(8192).lineSequence()
+                .filter { it.startsWith("\tat ") || it.startsWith("Caused by: ") }
+                .joinToString("\n") { it.removePrefix("Caused by: ").substringBefore(": ") }
+            val bytes = redact(header + throwable.javaClass.name + "\n" + stack).toByteArray()
+            javaCrashFile(app).outputStream().use { it.write(bytes, 0, minOf(bytes.size, 8192)) }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Crash write failed: ${e.javaClass.simpleName}")
+        } finally {
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+    }
+}
+
+private fun java.io.InputStream.snippet(size: Int) = use {
+    val bytes = ByteArray(size)
+    var offset = 0
+    while (offset < size) {
+        val count = it.read(bytes, offset, size - offset)
+        if (count <= 0) break
+        offset += count
+    }
+    String(bytes, 0, offset, Charsets.UTF_8)
+}
+
+private fun exitReasons(manager: ActivityManager, pkg: String): List<Map<String, Any>> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+    return try {
+        manager.getHistoricalProcessExitReasons(pkg, 0, 5).map { exit ->
+            val reason = when (exit.reason) {
+                ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+                ApplicationExitInfo.REASON_ANR -> "ANR"
+                ApplicationExitInfo.REASON_CRASH -> "CRASH"
+                ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+                else -> "OTHER(${exit.reason})"
+            }
+            val trace = try {
+                redact(exit.traceInputStream?.snippet(3072).orEmpty()).lineSequence()
+                    .filter { it.trimStart().startsWith("at ") || it.trimStart().startsWith("#") }
+                    .joinToString("\n")
+            } catch (e: Exception) {
+                Log.w(TAG, "Trace unavailable: ${e.javaClass.simpleName}")
+                ""
+            }
+            mapOf("reason" to reason, "status" to exit.status, "timestamp" to exit.timestamp,
+                "pssMb" to exit.pss / 1024, "rssMb" to exit.rss / 1024,
+                "description" to redact(exit.description.orEmpty()).take(200), "traceSnippet" to trace)
+        }
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "Exit history unavailable: ${e.javaClass.simpleName}")
+        emptyList()
+    }
+}
+
 class MainActivity : FlutterActivity() {
     companion object {
+        private val crashInstalled = AtomicBoolean(false)
         private const val DEVICE_CHANNEL = "com.cupo.x/device"
         private const val PLAYER_CONTROLS_CHANNEL = "com.cupo.x/player_controls"
         private const val UPDATER_CHANNEL = "com.cupo.x/updater"
@@ -43,6 +117,11 @@ class MainActivity : FlutterActivity() {
     }
 
     private var jsRuntime: CupoWebViewJsRuntime? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (crashInstalled.compareAndSet(false, true)) installCrashHandler(applicationContext)
+        super.onCreate(savedInstanceState)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -52,6 +131,37 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "isAndroidTv" -> result.success(profile["isTv"])
                     "getDeviceProfile" -> result.success(profile)
+                    "getCrashDiagnostics" -> {
+                        val app = applicationContext
+                        val pkg = packageName
+                        val main = Handler(Looper.getMainLooper())
+                        Thread {
+                            val diagnostics = try {
+                                val manager = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                                val mem = manager.memory()
+                                val file = javaCrashFile(app)
+                                mapOf(
+                                    "device" to profile + mapOf("availRamMb" to (mem.availMem shr 20),
+                                        "lowMemory" to mem.lowMemory),
+                                    "nativeCrashLog" to if (file.exists()) file.inputStream().snippet(8192) else "",
+                                    "exitReasons" to exitReasons(manager, pkg)
+                                )
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Diagnostics failed: ${e.javaClass.simpleName}")
+                                main.post { result.error("diagnostics", "Diagnostics unavailable", null) }
+                                return@Thread
+                            }
+                            main.post { result.success(diagnostics) }
+                        }.start()
+                    }
+                    "clearNativeCrashLog" -> result.success(try {
+                        val file = javaCrashFile(applicationContext)
+                        if (file.exists() && !file.delete()) throw java.io.IOException()
+                        true
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Crash clear failed: ${e.javaClass.simpleName}")
+                        false
+                    })
                     else -> result.notImplemented()
                 }
             }
@@ -308,9 +418,7 @@ class MainActivity : FlutterActivity() {
         try {
             val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             isLowRamDevice = manager.isLowRamDevice
-            val info = ActivityManager.MemoryInfo()
-            manager.getMemoryInfo(info)
-            totalRamMb = (info.totalMem / (1024L * 1024L)).toInt()
+            totalRamMb = (manager.memory().totalMem shr 20).toInt()
         } catch (e: RuntimeException) {
             Log.w(TAG, "Memory probe failed: ${e.javaClass.simpleName}")
         }

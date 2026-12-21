@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../utils/crash_blackbox.dart';
 import '../utils/http_client.dart' as cupo_http;
 import 'source_manager.dart';
 import 'subscription_loader.dart';
@@ -92,6 +93,7 @@ typedef LanPushHandler = Future<LanPushResult> Function(LanPushPayload payload);
 class LanPushServer {
   LanPushServer({
     required this.onPush,
+    this.crashReportProvider,
     this.preferredPort = defaultPort,
     this.maxBodyBytes = defaultMaxBodyBytes,
   });
@@ -103,6 +105,7 @@ class LanPushServer {
   static const int _pairTokenRandomBytes = 24;
 
   final LanPushHandler onPush;
+  final Future<String> Function()? crashReportProvider;
   final int preferredPort;
   final int maxBodyBytes;
 
@@ -114,12 +117,15 @@ class LanPushServer {
   int? get port => _server?.port;
   String? get lanIp => _lanIp;
   String? get pairToken => _pairToken;
-  String? get pushUrl {
+  String? get pushUrl => _url('/');
+  String? get crashUrl => _url('/crash');
+
+  String? _url(String path) {
     final ip = _lanIp;
     final p = _server?.port;
     final token = _pairToken;
     if (ip == null || p == null || token == null || token.isEmpty) return null;
-    return 'http://$ip:$p/?$tokenQueryParam=$token';
+    return 'http://$ip:$p$path?$tokenQueryParam=$token';
   }
 
   /// Generates a high-entropy 192-bit URL-safe pairing token using [Random.secure].
@@ -147,13 +153,11 @@ class LanPushServer {
     return diff == 0 && aBytes.isNotEmpty;
   }
 
-  /// Starts the LAN push HTTP server and returns the scannable
-  /// `http://<ip>:<port>/?token=<pairToken>` URL.
+  /// Returns the scannable URL for the active page.
   Future<String> start({int? portOverride}) async {
-    if (_server != null) {
-      return pushUrl!;
-    }
+    if (_server != null) return crashReportProvider == null ? pushUrl! : crashUrl!;
 
+    final ip = await detectLocalLanIpv4();
     final targetPort = portOverride ?? preferredPort;
     HttpServer server;
     try {
@@ -164,7 +168,7 @@ class LanPushServer {
 
     _server = server;
     _pairToken = _generatePairToken();
-    _lanIp = await detectLocalLanIpv4();
+    _lanIp = ip;
 
     server.listen(
       (request) {
@@ -175,7 +179,7 @@ class LanPushServer {
       },
     );
 
-    return pushUrl!;
+    return crashReportProvider == null ? pushUrl! : crashUrl!;
   }
 
   /// Strictly closes the listening socket, revokes the pairing token, and
@@ -565,37 +569,28 @@ class LanPushServer {
       final path = request.uri.path;
       final method = request.method.toUpperCase();
 
-      if (method == 'GET' && (path == '/' || path == '/index.html')) {
-        final token = _extractRequestToken(request);
-        if (!_verifyToken(token)) {
-          response.statusCode = HttpStatus.forbidden;
-          response.headers.contentType = ContentType.html;
-          response.write(_forbiddenPageHtml);
-          await response.close();
-          return;
-        }
-        response.statusCode = HttpStatus.ok;
+      final provider = crashReportProvider;
+      final pushPage = provider == null && (path == '/' || path == '/index.html');
+      if (method == 'GET' && (path == '/crash' || pushPage)) {
         response.headers.contentType = ContentType.html;
-        response.write(_renderPushWebHtml(_pairToken!));
+        if (!_verifyToken(_extractRequestToken(request))) {
+          response.statusCode = HttpStatus.forbidden;
+          response.write(_forbiddenPageHtml);
+        } else if (pushPage) {
+          response.write(_renderPushWebHtml(_pairToken!));
+        } else if (provider == null) {
+          response.statusCode = HttpStatus.notFound;
+        } else {
+          response.write(_crashHtml(await provider()));
+        }
         await response.close();
-        return;
-      }
-
-      if (method == 'POST' && path == '/api/push') {
+      } else if (provider == null && method == 'POST' && path == '/api/push') {
         await _handlePushApi(request);
-        return;
-      }
-
-      if (method == 'POST' && path == '/api/push/live') {
+      } else if (provider == null && method == 'POST' && path == '/api/push/live') {
         await _handleLivePushApi(request);
-        return;
+      } else {
+        await _writeJson(response, HttpStatus.notFound, const {'ok': false, 'message': '接口不存在'});
       }
-
-      await _writeJson(
-        response,
-        HttpStatus.notFound,
-        const {'ok': false, 'message': '接口不存在'},
-      );
     } catch (_) {
       try {
         await _writeJson(
@@ -971,6 +966,28 @@ class LanPushServer {
   // ---------------------------------------------------------------------------
   // Embedded Dark Mobile-First Responsive Web UI (`GET /?token=<pairToken>`)
   // ---------------------------------------------------------------------------
+
+  static String _crashHtml(String report) => '''<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CupO-X 崩溃诊断日志</title>
+<style>body{background:#121318;color:#eee;font:16px system-ui;margin:5% auto;padding:0 16px;max-width:900px}
+button,a{display:inline-block;padding:12px;margin:4px;border:0;border-radius:10px;background:#303443;color:white;text-decoration:none;font:inherit}
+button{background:#b72540}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}</style>
+<h2>崩溃诊断日志</h2><button id="copy">一键复制报告</button>
+<a id="save" download="cupox-crash.txt">下载 .txt</a>
+<a href="https://github.com/kbykb/CupO-X/issues" rel="noreferrer" target="_blank">打开 GitHub Issues</a>
+<pre id="log">${const HtmlEscape().convert(CrashBlackBox.sanitize(report))}</pre>
+<script>
+const text=document.querySelector('#log').textContent, button=document.querySelector('#copy');
+document.querySelector('#save').href=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}));
+button.onclick=async()=>{
+  try { await navigator.clipboard.writeText(text); button.textContent='已复制'; }
+  catch (error) {
+    const box=document.createElement('textarea'); box.value=text; document.body.append(box); box.select();
+    button.textContent=document.execCommand('copy')?'已复制':'请长按正文复制'; box.remove();
+  }
+};
+</script></html>''';
 
   static String _renderPushWebHtml(String token) {
     // Token is base64url-only; jsonEncode guarantees safe JS string injection.

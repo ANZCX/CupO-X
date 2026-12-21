@@ -13,6 +13,7 @@ import 'core/metadata/media_meta_service.dart';
 import 'core/sources/default_subscription_bootstrap.dart';
 import 'core/sources/source_manager.dart';
 import 'core/storage/storage_service.dart';
+import 'core/utils/crash_blackbox.dart';
 import 'core/utils/device_profile.dart';
 import 'core/utils/http_client.dart';
 import 'ui/shell/cupo_shell.dart';
@@ -23,6 +24,9 @@ Future<void> main() async {
   MediaKit.ensureInitialized();
   await CupoDeviceProfile.init();
   final constrained = CupoDeviceProfile.isConstrainedTvOrLowMem;
+  await CrashBlackBox.instance.init();
+  CrashBlackBox.instance.installFlutterHooks();
+  CrashBlackBox.instance.recordBreadcrumb('BOOT', 'ready constrained=$constrained');
   if (constrained) {
     final limits = CupoDeviceProfile.recommendedImageCacheLimits(
       isConstrained: constrained,

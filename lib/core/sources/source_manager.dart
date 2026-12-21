@@ -13,6 +13,7 @@ import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
 import '../sync/lan_history_sync.dart';
 import '../update/update_service.dart';
+import '../utils/crash_blackbox.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
@@ -1544,6 +1545,9 @@ class SourceManager extends ChangeNotifier {
           await storage.deleteLocalLivePlaylist(live.url);
         }
       }
+    }
+    if (next.isNotEmpty || result.lives.isNotEmpty) {
+      CrashBlackBox.instance.recordBreadcrumb('REPO', 'sites=${_sites.length} lives=${_liveSources.length}');
     }
     return next.length == result.sites.length
         ? result
