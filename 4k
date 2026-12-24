@@ -1,0 +1,194 @@
+{
+  "sites": [
+    {
+      "key": "wogg_4k",
+      "name": "玩偶哥哥 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.wogg.one",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 0,
+      "enabled": true
+    },
+    {
+      "key": "wogg_4k_live",
+      "name": "玩偶哥哥 4K（live）",
+      "type": "panHtml",
+      "apiUrl": "https://www.wogg.live",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 1,
+      "enabled": true
+    },
+    {
+      "key": "wogg_4k_net",
+      "name": "玩偶哥哥 4K（net）",
+      "type": "panHtml",
+      "apiUrl": "https://www.wogg.net",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 2,
+      "enabled": true
+    },
+    {
+      "key": "muou_4k",
+      "name": "木偶 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.muou.site",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 3,
+      "enabled": true
+    },
+    {
+      "key": "labi_4k",
+      "name": "蜡笔 4K",
+      "type": "panHtml",
+      "apiUrl": "http://xiaocge.fun",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 4,
+      "enabled": true
+    },
+    {
+      "key": "zhizhen_4k",
+      "name": "至臻 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.zhizhenpan.fun",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 5,
+      "enabled": true
+    },
+    {
+      "key": "duoduo_4k",
+      "name": "多多 4K",
+      "type": "panHtml",
+      "apiUrl": "https://tv.yydsys.top",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 6,
+      "enabled": true
+    },
+    {
+      "key": "ouge_4k",
+      "name": "欧哥 4K",
+      "type": "panHtml",
+      "apiUrl": "https://woog.nxog.eu.org",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 7,
+      "enabled": true
+    },
+    {
+      "key": "erxiao_4k",
+      "name": "二小 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.2xiaopan.top",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 8,
+      "enabled": true
+    },
+    {
+      "key": "huban_4k",
+      "name": "虎斑 4K",
+      "type": "panHtml",
+      "apiUrl": "http://xhban.xyz:20720",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 9,
+      "enabled": true
+    },
+    {
+      "key": "shandian_4k",
+      "name": "闪电 4K",
+      "type": "panHtml",
+      "apiUrl": "https://shandian.blog",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 10,
+      "enabled": true
+    },
+    {
+      "key": "kuaiying_4k",
+      "name": "快映 4K",
+      "type": "panHtml",
+      "apiUrl": "http://xsayang.fun:12512",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 11,
+      "enabled": true
+    },
+    {
+      "key": "huajuan_4k",
+      "name": "花卷 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.hjzhencai.top",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 12,
+      "enabled": true
+    },
+    {
+      "key": "quarktv_4k",
+      "name": "夸克 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.quarktv.cc",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 13,
+      "enabled": true
+    },
+    {
+      "key": "qingying_4k",
+      "name": "清影 4K",
+      "type": "panHtml",
+      "apiUrl": "http://www.revohd.com",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 14,
+      "enabled": true
+    },
+    {
+      "key": "kuafu_4k",
+      "name": "夸父 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.kfzys.net",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 15,
+      "enabled": true
+    },
+    {
+      "key": "zhinan_4k",
+      "name": "指南 4K",
+      "type": "panHtml",
+      "apiUrl": "https://4kzn.com",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 16,
+      "enabled": true
+    },
+    {
+      "key": "tudou_pan",
+      "name": "土豆网盘",
+      "type": "panHtml",
+      "apiUrl": "https://tudou.lvdoui.top",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 17,
+      "enabled": true
+    },
+    {
+      "key": "guanying_4k",
+      "name": "观影 4K",
+      "type": "panHtml",
+      "apiUrl": "https://www.gyg.la",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 18,
+      "enabled": true
+    }
+  ]
+}
