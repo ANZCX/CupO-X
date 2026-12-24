@@ -11,43 +11,13 @@
       "enabled": true
     },
     {
-      "key": "huban_4k",
-      "name": "虎斑 4K",
-      "type": "panHtml",
-      "apiUrl": "http://103.40.14.172:16968",
-      "searchable": true,
-      "quickSearch": true,
-      "order": 1,
-      "enabled": true
-    },
-    {
-      "key": "kuaiying_4k",
-      "name": "快映/傻样 4K",
-      "type": "panHtml",
-      "apiUrl": "http://103.205.254.65:15153",
-      "searchable": true,
-      "quickSearch": true,
-      "order": 2,
-      "enabled": true
-    },
-    {
       "key": "muou_4k",
       "name": "木偶 4K",
       "type": "panHtml",
       "apiUrl": "https://www.muoua.top",
       "searchable": true,
       "quickSearch": true,
-      "order": 3,
-      "enabled": true
-    },
-    {
-      "key": "duoduo_4k",
-      "name": "多多 4K",
-      "type": "panHtml",
-      "apiUrl": "https://tv.214521.xyz",
-      "searchable": true,
-      "quickSearch": true,
-      "order": 4,
+      "order": 1,
       "enabled": true
     },
     {
@@ -57,7 +27,7 @@
       "apiUrl": "https://woggpan.888484.xyz",
       "searchable": true,
       "quickSearch": true,
-      "order": 5,
+      "order": 2,
       "enabled": true
     },
     {
@@ -67,7 +37,47 @@
       "apiUrl": "https://woog.nxog.eu.org",
       "searchable": true,
       "quickSearch": true,
+      "order": 3,
+      "enabled": true
+    },
+    {
+      "key": "labi_4k",
+      "name": "蜡笔 4K",
+      "type": "panHtml",
+      "apiUrl": "http://tvpanpan.site",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 4,
+      "enabled": true
+    },
+    {
+      "key": "duoduo_4k",
+      "name": "多多 4K",
+      "type": "panHtml",
+      "apiUrl": "https://tv.yydsys.cc",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 5,
+      "enabled": true
+    },
+    {
+      "key": "huban_4k",
+      "name": "虎斑 4K",
+      "type": "panHtml",
+      "apiUrl": "http://103.40.14.172:16968",
+      "searchable": true,
+      "quickSearch": true,
       "order": 6,
+      "enabled": true
+    },
+    {
+      "key": "kuaiying_4k",
+      "name": "快映/傻样",
+      "type": "panHtml",
+      "apiUrl": "http://103.205.254.65:15153",
+      "searchable": true,
+      "quickSearch": true,
+      "order": 7,
       "enabled": true
     }
   ]
