@@ -52,7 +52,7 @@
     },
     {
       "key": "wogg_4k",
-      "name": "玩偶哥哥 4K（可用镜像）",
+      "name": "玩偶哥哥 4K",
       "type": "panHtml",
       "apiUrl": "https://woggpan.888484.xyz",
       "searchable": true,
